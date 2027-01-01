@@ -1,0 +1,51 @@
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  deploy:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: self-hosted
+    steps:
+      - name: Deploy to server
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -e
+            cd /home/${{ secrets.DEPLOY_USER }}/flask-image-processor
+
+            # 1. Record current running image tag (for rollback)
+            PREV_TAG=$(docker inspect --format='{{.Config.Image}}' api-1 2>/dev/null | awk -F: '{print $NF}' || echo "")
+
+            # 2. Pull new image (SHA tag, immutable)
+            export IMAGE_TAG="${{ github.event.workflow_run.head_sha }}"
+            echo "Deploying $IMAGE_TAG (previous: $PREV_TAG)"
+            docker pull ghcr.io/${{ github.repository }}:$IMAGE_TAG
+
+            # 3. Stop old container, start new one
+            docker compose down
+            IMAGE_TAG=$IMAGE_TAG docker compose up -d
+
+            # 4. Health check: poll /health, up to 30 seconds
+            for i in $(seq 1 15); do
+              if curl -sf https://project3watch.com/health > /dev/null 2>&1; then
+                echo "Health check passed"
+                exit 0
+              fi
+              sleep 2
+            done
+
+            # 5. Health check failed → rollback
+            echo "Health check failed, rolling back to $PREV_TAG"
+            if [ -n "$PREV_TAG" ]; then
+              docker pull ghcr.io/${{ github.repository }}:$PREV_TAG
+              IMAGE_TAG=$PREV_TAG docker compose up -d
+            fi
+            exit 1
